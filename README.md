@@ -23,7 +23,7 @@ The panel loads its state and confirmation extensions through non-interactive Ba
 
 ## Optional settings
 
-See the [optional Pi workflow bundle](workflow/README.md) for agent profiles and skills. The panel does not install them.
+See the [optional Pi workflow bundle](workflow/README.md) for default research routing, agent profiles, and skills. The panel does not install it.
 
 Use absolute paths for XDG variables and panel settings.
 
