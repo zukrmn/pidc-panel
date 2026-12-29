@@ -23,6 +23,8 @@ The panel loads its state and confirmation extensions through non-interactive Ba
 
 ## Optional settings
 
+See the [optional Pi workflow bundle](workflow/README.md) for agent profiles and skills. The panel does not install them.
+
 Use absolute paths for XDG variables and panel settings.
 
 - `PIDC_PROJECT_ROOT=/path/to/projects` adds immediate child directories to the new-session picker.
