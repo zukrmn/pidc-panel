@@ -1,0 +1,2 @@
+# Non-interactive Bash also loads this for compatible subagent launchers.
+pi() { command pi -e "$PIDC_SHARE/state.ts" -e "$PIDC_SHARE/guard.ts" "$@"; }

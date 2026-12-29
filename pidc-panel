@@ -1,0 +1,257 @@
+#!/bin/sh
+# Manage Pi sessions on a dedicated tmux server. Usage: pidc-panel [FOLDER]
+umask 077
+share=${XDG_DATA_HOME:-$HOME/.local/share}/pidc-panel
+export PIDC_SHARE="$share" PIDC_SOCKET="${PIDC_SOCKET:-pidc-panel}"
+case $PIDC_SOCKET in .|..|*[!a-zA-Z0-9_.-]*) printf '%s\n' 'Invalid PIDC_SOCKET.' >&2; exit 1 ;; esac
+run=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/pidc-panel/$PIDC_SOCKET
+recent=${PIDC_VIEW:+$PIDC_VIEW/recent}
+tab=$(printf '\t') esc=$(printf '\033')
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+t() { tmux -L "$PIDC_SOCKET" -f "${PIDC_TMUX_CONF:-$share/tmux.conf}" "$@"; }
+
+# Pi accepts a leading ~ or file URL. Anchor relative overrides to the panel folder.
+absolute() {
+	case $1 in
+	'~') set -- "$HOME" ;;
+	'~/'*) set -- "$HOME/${1#\~/}" ;;
+	file://*) path=$(node -e 'console.log(require("node:url").fileURLToPath(process.argv[1]))' -- "$1") || return 1; set -- "$path" ;;
+	esac
+	realpath -ms -- "$1"
+}
+
+tmux_arg() { case $1 in *';') printf '%s\\;' "${1%;}" ;; *) printf '%s' "$1" ;; esac; }
+
+# A multi-argument tmux command runs directly. Use its client's cwd, not a tmux format.
+start_pi() (
+	cd -- "$1" || exit
+	if [ -n "$2" ]; then
+		set -- --session "$2" \; set-option -p @pi_file "$(tmux_arg "$2")"
+	else
+		set --
+	fi
+	t new-session -d -P -F '#{pane_id}' -e "BASH_ENV=$share/bash-env" -e "PIDC_SHARE=$share" -e "PIDC_RUN=$run" \
+		-e PI_SUBAGENT_NAME= -e PI_SUBAGENT_AGENT= \
+		-e "$(tmux_arg "PI_CODING_AGENT_DIR=$PI_CODING_AGENT_DIR")" -e "$(tmux_arg "PI_CODING_AGENT_SESSION_DIR=$PI_CODING_AGENT_SESSION_DIR")" \
+		bash -c 'trap '\''tmux kill-session -t "$TMUX_PANE" 2>/dev/null || :'\'' EXIT
+		pi "$@" || { printf "\nPi ended with an error. Press Enter to close: "; read -r _; }' pi "$@"
+)
+
+attach() { pane_id "$1" && t select-pane -t "$1" \; attach-session -t "$1" <> "$PIDC_TTY"; }
+
+# Saved session metadata is cached in the private picker directory as TSV.
+describe() {
+	head -n 1 "$1" | jq -j 'if (.cwd | type) == "string" and (.cwd | startswith("/") and (test("[[:cntrl:]]") | not)) then .cwd else "?" end'
+	printf '\t'
+	{ grep -a '^{"type":"session_info"' "$1" | tail -n 1 | jq -r '.name // empty | strings | gsub("[[:cntrl:]]"; " ")'
+	  grep -am 1 '^{"type":"message".*"role":"user"' "$1" | jq -r '.message.content | strings, (arrays | .[] | .text // empty) | gsub("[[:cntrl:]]"; " ")'
+	} | gawk 'NF { gsub(/(\/tmp\/pi-clipboard-[^ ]+ *)+/, "[image] "); print substr($0, 1, 120); found = 1; exit } END { if (!found) print "(empty)" }'
+}
+
+recents() {
+	next=$(mktemp "$PIDC_VIEW/recent.XXXXXXXX") || return 1
+	if [ -n "$PI_CODING_AGENT_SESSION_DIR" ]; then
+		sessions=$PI_CODING_AGENT_SESSION_DIR depth=1
+	else
+		sessions=$PI_CODING_AGENT_DIR/sessions depth=2
+	fi
+	{ [ ! -d "$sessions" ] || find -L "$sessions" -mindepth "$depth" -maxdepth "$depth" -type f -name '*.jsonl' -printf '%T@\t%p\0'; } |
+		sort -z -rn | PIDC_OPEN="$1" gawk -v RS='\0' -F '\t' '
+			BEGIN { split(ENVIRON["PIDC_OPEN"], panes, "\n"); for (i in panes) { split(panes[i], p, FS); open[p[10]] = 1 } }
+			NF == 2 && $2 !~ /[[:cntrl:]]/ && !($2 in open) { print; if (++n == 50) exit }' |
+		gawk -F '\t' 'ARGIND == 1 { if (NF == 4) c[$1 FS $2] = $3 FS $4; next }
+			{ print $0 FS c[$0] }' "$recent" - |
+		while IFS= read -r l; do
+			f=${l#*"$tab"} f=${f%%"$tab"*}
+			case $l in *"$tab"*"$tab"?*) printf '%s\n' "$l" ;; *) printf '%s\t%s\t%s\n' "${l%%"$tab"*}" "$f" "$(describe "$f")" ;; esac
+		done > "$next" && mv -fT -- "$next" "$recent"
+	cat "$recent"
+}
+
+list() {
+	live=$(t list-panes -a -F "P$tab#{session_id}$tab#{pane_id}$tab#{@pi_state}$tab#{@pi_since}$tab#{@pi_ctx}$tab#{@pi_agent}$tab#{@pi_name}$tab#{@pi_now}$tab#{@pi_file}" 2>/dev/null)
+	{ printf '%s\n' "$live"; recents "$live"; } | gawk -F '\t' -v cols="${FZF_COLUMNS:-120}" '
+		function age(s) { s = now - s; return s < 60 ? "now" : s < 3600 ? int(s / 60) "m" : s < 86400 ? int(s / 3600) "h" : int(s / 86400) "d" }
+		function day(s, d) { d = strftime("%F", s); return d == strftime("%F", now) ? strftime("%H:%M", s) : d == strftime("%F", now - 86400) ? "yesterday" : strftime("%d/%m", s) }
+		function fit(s, n) { return length(s) > n ? substr(s, 1, n - 1) "…" : sprintf("%-" n "s", s) }
+		function mark(s) { return s == "waiting" ? B "◆" : s == "working" ? G "●" : D "○" }
+		BEGIN { now = systime(); w = int(cols * .42) - 22; w = w < 12 ? 12 : w
+			E = "\033["; R = E "0m"; B = E "1m"; D = E "2m"; G = E "32m"; V = E "1;7m" }
+		$1 == "P" {
+			s = $2
+			if (!(s in seen)) { ids[++n] = s; seen[s] = 1 }
+			if ($7 == "") { key[s] = $3; own[s] = $4; since[s] = $5; ctx[s] = $6; name[s] = $8 }
+			else if ($4 != "") sub_[s] = sub_[s] $3 "\t  " D "└ " R mark($4) R " " fit($7 ": " $8, w - 4) " " ($4 == "waiting" ? V : D) fit($4 == "waiting" ? "needs you" : $9, 9) R sprintf("%5s", age($5)) "\n"
+			best[s] = ($4 == "waiting" || best[s] == "waiting") ? "waiting" : ($4 == "working" || best[s] == "working") ? "working" : "idle"
+			next }
+		NF > 3 { old[++m] = $2 "\t  " D fit($4, w) sprintf("%15s", day($1)) R }
+		END {
+			for (i = 1; i <= n; i++) c[best[ids[i]]]++
+			printf "-\t%s PI %s %d open%s%s\n", B E "7m", R, n, c["working"] ? " · " G c["working"] " working" R : "", c["waiting"] ? "  " V " " c["waiting"] " needs you " R : ""
+			split("waiting working idle", order, " ")
+			for (o = 1; o <= 3; o++) for (i = 1; i <= n; i++) if (best[s = ids[i]] == order[o]) {
+				if (key[s] != "") printf "%s\t%s%s %s%s%s%6s%9s\n", key[s], mark(best[s]), R, best[s] == "waiting" ? B : "", fit(name[s] == "" ? "new session" : name[s], w), R, ctx[s] == "" ? "" : ctx[s] "%", own[s] == "" ? "starting" : age(since[s])
+				printf "%s", sub_[s]
+			}
+			if (m) print "=\t" D "── recent ──" R
+			for (i = 1; i <= m; i++) print old[i]
+		}'
+}
+
+pane_id() { case ${1#%} in ''|*[!0-9]*) return 1 ;; esac; [ "${1#%}" != "$1" ]; }
+pick() { PIDC_PICK="$1" gawk -F '\t' '$2 == ENVIRON["PIDC_PICK"] { print; exit }' "$recent"; }
+preview() {
+	lines=${FZF_PREVIEW_LINES:-24}
+	case $lines in *[!0-9]*) lines=24 ;; esac
+	lines=$((lines > 6 ? lines - 6 : 1))
+	case $1 in
+	%*) pane_id "$1" || return
+		t display-message -p -t "$1" "${esc}[1m#{@pi_name}${esc}[0m
+#{@pi_model} · #{@pi_think}#{?@pi_ctx, · context #{@pi_ctx}%% (#{@pi_tokens}),}
+Folder: #{@pi_cwd}
+#{?#{==:#{@pi_state},waiting},${esc}[1;7m Needs you ${esc}[0;1m #{@pi_now}${esc}[0m,#{?#{==:#{@pi_state},working},${esc}[32mNow: #{@pi_now}${esc}[0m,Idle}}
+"
+		t capture-pane -ep -t "$1" | gawk '{ l[NR] = $0 } /[^ ]/ { n = NR } END { for (i = 1; i <= n; i++) print l[i] }' | tail -n "$lines" ;;
+	/*) [ -n "$(pick "$1")" ] || return
+		pick "$1" | gawk -F '\t' -v b="$esc[1m" -v r="$esc[0m" '{ print b $4 r "\nClosed, Enter continues it\nFolder: " $3 "\nLast used: " strftime("%d/%m/%Y %H:%M", $1) "\n" }'
+		tail -c 200000 "$1" | grep -a '^{"type":"message"' | jq -r --arg b "$esc[1m" --arg r "$esc[0m" '.message | select(.role == "user" or .role == "assistant") |
+			(.role | {user: "You", assistant: "Pi"}[.]) as $who | [.content | strings, (arrays | .[] | .text // empty)] | join("\n") | select(. != "") |
+			(split("\n") | map(gsub("[[:cntrl:]]"; " ")) | join("\n")) | $b + $who + $r + "\n" + . + "\n"' |
+			tail -n "$lines" ;;
+	esac
+}
+
+ask() { printf '\033[H\033[2J\n  %s' "$1"; read -r answer; }
+
+rename_saved() {
+	# Resolve the standard npm launcher to the public SDK entry point in the same package.
+	entry=$(readlink -f -- "$(command -v pi)")
+	case $entry in */dist/bundle/cli.js) entry=${entry%/bundle/cli.js}/index.js ;; */dist/cli.js) entry=${entry%/cli.js}/index.js ;; *) return 1 ;; esac
+	[ -f "$entry" ] || return 1
+	node --input-type=module -e '
+		import { pathToFileURL } from "node:url";
+		const [sdk, file, name] = process.argv.slice(1);
+		const { SessionManager } = await import(pathToFileURL(sdk).href);
+		SessionManager.open(file).appendSessionInfo(name);
+	' -- "$entry" "$1" "$2"
+}
+
+# Coordinate by tmux socket, even when pickers use different XDG directories.
+# Release the lock before any prompt or attach; never pass it to tmux or Pi.
+saved_action() (
+	uid=$(id -u) || exit 1
+	socket_dir=${TMUX_TMPDIR:-/tmp}/tmux-$uid
+	mkdir -p -- "$socket_dir" && [ ! -L "$socket_dir" ] &&
+		[ "$(stat -c '%u:%a' -- "$socket_dir")" = "$uid:700" ] || exit 1
+	exec 9>> "$socket_dir/.pidc-panel lock $PIDC_SOCKET"
+	flock -x 9 || exit 1
+	[ -f "$2" ] || exit 1
+	# Match English connection errors and keep the tab separator under LC_ALL=C.
+	if ! panes=$(LC_ALL=C t -u list-panes -a -F "#{pane_id}$tab#{@pi_file}" 9>&- 2>&1); then
+		case $panes in
+		'no server running on '*|'error connecting to '*' (No such file or directory)') panes= ;;
+		*) exit 1 ;;
+		esac
+	fi
+	pane=
+	while IFS= read -r row; do
+		file=${row#*"$tab"}
+		if [ "$file" = "$2" ] || [ "$file" -ef "$2" ]; then
+			pane=${row%%"$tab"*}; break
+		fi
+	done <<EOF
+$panes
+EOF
+	case $1 in
+	resume) if [ -n "$pane" ]; then printf '%s\n' "$pane"; else start_pi "$3" "$2" 9>&-; fi ;;
+	rename) [ -z "$pane" ] || exit 3; rename_saved "$2" "$3" 9>&- || exit 1 ;;
+	esac
+)
+
+case $1 in
+--tick)
+	[ -n "$recent" ] || exit 1
+	next_list=$(mktemp "$PIDC_VIEW/list.XXXXXXXX") || exit 1
+	list > "$next_list"
+	if cmp -s "$next_list" "$PIDC_VIEW/list"; then rm -f -- "$next_list"
+	elif mv -fT -- "$next_list" "$PIDC_VIEW/list"; then printf '%s\n' 'reload-sync(cat "$PIDC_VIEW/list")'; fi
+	exit ;;
+--preview) preview "$2"; exit ;;
+--open)
+	case $2 in
+	%*) attach "$2" ;;
+	/*) l=$(pick "$2"); [ -n "$l" ] || exit 1; l=${l#*"$tab"*"$tab"}; dir=${l%%"$tab"*}
+		# If the saved cwd is missing, let Pi offer its own resume choices.
+		[ -d "$dir" ] || dir=$PWD
+		pane=$(saved_action resume "$2" "$dir") && attach "$pane" ;;
+	esac; exit ;;
+--new)
+	dir=$({ pwd -P; cut -f 3 "$recent"; [ -z "$PIDC_PROJECT_ROOT" ] || printf '%s\n' "$PIDC_PROJECT_ROOT"/*/; } |
+		gawk '{ if ($0 != "/") sub(/\/$/, "") } !seen[$0]++ && $0 !~ /[[:cntrl:]]/' |
+		while IFS= read -r d; do [ -d "$d" ] && printf '%s\n' "$d"; done |
+		fzf --with-shell 'sh -c' --layout=reverse --border --border-label ' New session in ' --prompt '> ' --info=hidden) &&
+		pane=$(start_pi "$dir") && attach "$pane"; exit ;;
+--rename)
+	case $2 in
+	%*) pane_id "$2" && ask 'New name: ' && [ -n "$answer" ] || exit 1
+		tmp=$(mktemp "$run/name.XXXXXXXX") || exit 1
+		printf '%s\n' "$answer" > "$tmp" && mv -fT -- "$tmp" "$run/$2.name" ;;
+	/*) [ -n "$(pick "$2")" ] && ask 'New name: ' && [ -n "$answer" ] || exit 1
+		saved_action rename "$2" "$answer" 2>/dev/null
+		case $? in
+		0) ;;
+		3) ask 'This session is already open. Rename it from the live list. Press Enter: '; exit 1 ;;
+		*) ask 'Could not rename the saved session. See the README for supported Pi layouts. Press Enter: '; exit 1 ;;
+		esac ;;
+	esac; exit ;;
+--end)
+	pane_id "$2" || exit
+	agent=$(t display-message -p -t "$2" '#{@pi_agent}') || exit 1
+	[ -z "$agent" ] || exit # A subagent ends with its session, or from inside it.
+	states=$(t list-panes -s -t "$2" -F '#{@pi_state}') || exit 1
+	printf '%s\n' "$states" | grep -qvx idle && { ask 'Still working. End it and its subagents? [y/N] '; [ "$answer" = y ] || exit; }
+	t kill-session -t "$2"; exit ;;
+esac
+
+[ "$#" -le 1 ] || fail 'Usage: pidc-panel [FOLDER]'
+PIDC_PANEL=$(readlink -f -- "$0") || fail 'Could not find the panel executable.'
+[ "$#" -eq 0 ] || CDPATH= cd -- "$1" || exit 1
+PI_CODING_AGENT_DIR=$(absolute "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}") || exit 1
+if [ -n "$PI_CODING_AGENT_SESSION_DIR" ]; then
+	PI_CODING_AGENT_SESSION_DIR=$(absolute "$PI_CODING_AGENT_SESSION_DIR") || exit 1
+fi
+export PIDC_PANEL PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
+[ -r "$share/bash-env" ] && [ -r "$share/state.ts" ] && [ -r "$share/guard.ts" ] && [ -r "${PIDC_TMUX_CONF:-$share/tmux.conf}" ] || fail 'Panel support files not found. See the README installation steps.'
+case $run in /*) ;; *) fail 'Use an absolute XDG runtime or cache directory.' ;; esac
+mkdir -p -- "$run" && [ ! -L "$run" ] && [ "$(stat -c '%u:%a' -- "$run")" = "$(id -u):700" ] || fail 'The panel runtime directory must be private (mode 0700).'
+PIDC_TTY=$(tty) || fail 'Run pidc-panel from a terminal.'
+PIDC_VIEW=$(mktemp -d "$run/view.XXXXXXXX") || exit 1
+export PIDC_TTY PIDC_VIEW
+trap 'rm -rf -- "$PIDC_VIEW"' EXIT
+trap 'exit 1' HUP INT TERM
+recent=$PIDC_VIEW/recent
+: > "$recent"
+list > "$PIDC_VIEW/list"
+
+keys='n,r,x,q,j,k,/'
+closed="clear-query+hide-input+rebind($keys)"
+again='refresh-preview+bg-transform("$PIDC_PANEL" --tick)'
+set -- fzf --with-shell 'sh -c' --ansi --layout=reverse --no-sort --no-input --info=hidden --prompt ' / ' \
+	--delimiter '\t' --with-nth 2.. --id-nth 1 --track --header-lines=1 --header-first --pointer '▌' --gutter ' ' \
+	--exact --footer-border=none --list-border=rounded --preview-border=rounded --preview-window 'right,58%,nowrap,noinfo' --preview '"$PIDC_PANEL" --preview {s1}' \
+	--footer ' enter open · n new · r rename · x end · / search · q quit' \
+	--bind "every(1):$again" \
+	--bind "enter:execute(\"\$PIDC_PANEL\" --open {s1})+$closed+$again" \
+	--bind "n:execute(\"\$PIDC_PANEL\" --new)+$again" \
+	--bind "r:execute(\"\$PIDC_PANEL\" --rename {s1})+$again" \
+	--bind "x:execute(\"\$PIDC_PANEL\" --end {s1})+$again" \
+	--bind "/:unbind($keys)+show-input" \
+	--bind "esc:transform:[ \"\$FZF_INPUT_STATE\" = hidden ] || echo '$closed'" \
+	--bind 'q:abort,j:down,k:up'
+set -- env -u TMUX -u TMUX_PANE -u BASH_ENV -u FZF_DEFAULT_OPTS -u FZF_DEFAULT_OPTS_FILE -u FZF_DEFAULT_COMMAND "$@"
+if [ "${PIDC_OPAQUE:-0}" = 1 ]; then
+	command -v opaque >/dev/null || fail 'PIDC_OPAQUE=1 requires a local opaque wrapper.'
+	set -- opaque "$@"
+fi
+"$@" < "$PIDC_VIEW/list"
