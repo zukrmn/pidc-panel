@@ -30,7 +30,6 @@ The `researcher` profile lists `web_search` and `web_fetch` as optional tools. A
 Skills work with standard Pi and do not need the subagent extension. Put each skill directory under `.pi/skills/` in a trusted project, or under `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/skills/` for personal use. Pi resolves skills separately from agent profiles and warns on duplicate skill names. Check for existing copies before adding one. Invoke an installed skill by name, for example `/skill:translate en Bonjour`.
 
 - [`suckless-development`](skills/suckless-development/SKILL.md): Small Unix-style tools and conventions.
-- [`void-workstation`](skills/void-workstation/SKILL.md): Void Linux packages, services, and desktop setup.
 - [`translate`](skills/translate/SKILL.md): Formal and casual translations without extra tools.
 - [`caveman`](skills/caveman/SKILL.md): Verbatim from [pinned upstream](https://github.com/JuliusBrussee/caveman/tree/0d95a81d35a9f2d123a5e9430d1cfc43d55f1bb0/skills/caveman); [MIT notice, Julius Brussee](skills/caveman/LICENSE).
 - [`ponytail`](skills/ponytail/SKILL.md): Verbatim from [pinned upstream](https://github.com/DietrichGebert/ponytail/tree/b6c04480c03e8db2f035751d7c46289779ec3362/skills/ponytail); [MIT notice, DietrichGebert](skills/ponytail/LICENSE).
